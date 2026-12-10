@@ -34,7 +34,7 @@ Obsidian Plugin  ◀──sync──▶  Cloudflare R2  ◀──MCP──▶  C
 4. **Configure**:
    - Settings → Vault Bridge
    - Enter the relay URL and token your admin gave you
-   - Click "Initial upload" to push your existing vault to R2
+   - Click "Sync now". Into an empty cloud vault, it uploads your vault. If your token's cloud vault already has files, it first asks whether that vault is yours (see [First sync](#first-sync)).
 5. **Add the connector to Claude.ai**:
    - Open Claude.ai → Settings → Integrations
    - Add an MCP connector with the URL your admin gave you
@@ -67,7 +67,7 @@ Open Settings → Vault Bridge to configure:
 Two action buttons at the bottom of the settings panel:
 
 - **Sync now** — trigger a full sync immediately
-- **Initial upload** — push every file in your vault to R2 (use once when first connecting a vault, this may take a few minutes to complete)
+- **Initial upload** — upload every file to an *empty* cloud vault. It won't run if the cloud vault already has files and never overwrites a cloud file. Usually not needed: the first "Sync now" does the same.
 
 ## Status bar
 
@@ -87,6 +87,19 @@ In normal use, conflicts are extremely rare:
 - When Obsidian is closed, you're not editing files
 
 If a true conflict happens — same file modified both locally and in R2 since the last sync — the **R2 version wins** and your local version is saved as `<filename>.conflict.md`. You can review and merge manually.
+
+## Setup link
+
+Instead of typing the relay URL and token, your admin can send you a **setup link** (by email or text). Open it on the device with your vault, make sure Obsidian is open, and tap **Open in Obsidian**. The plugin asks you to confirm the server's address, then connects the vault and runs its first sync. The link works once and expires; it never contains your token. If you didn't expect a link, or don't recognise the address, choose Cancel and nothing changes.
+
+Admins: `tokens-cli setup-link <token> [--days N]` in the relay repo mints the link.
+
+## First sync
+
+**One token per vault.** The token *is* the cloud vault, so the same token on two different vaults would merge them. To guard against that:
+
+- The first time a device syncs with a token whose cloud vault already has files, the plugin stops and asks **"Is this your vault?"**. It shows the file count, when the vault last changed and its main folders. Choose **This is my vault** to combine (nothing is deleted; where both sides changed a file, the cloud wins and your copy is kept as `.conflict.md`), or **Wrong token, stop** to apply nothing. Background syncs never combine on their own; they show a notice and wait for "Sync now".
+- Changing the token or relay URL clears this device's sync history, so the next sync is a first sync again. (Older versions kept the history, which could delete local files that weren't in the new token's vault.)
 
 ## Multiple devices
 

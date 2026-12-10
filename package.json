@@ -1,11 +1,12 @@
 {
   "name": "vault-bridge-plugin",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Obsidian plugin for Vault Bridge — syncs your vault to Cloudflare R2",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "vitest run"
   },
   "keywords": [
     "obsidian",
@@ -21,6 +22,7 @@
     "esbuild": "^0.28.1",
     "obsidian": "^1.7.2",
     "tslib": "^2.7.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.7"
   }
 }

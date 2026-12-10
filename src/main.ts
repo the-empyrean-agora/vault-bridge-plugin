@@ -12,7 +12,10 @@ import {
   isExcluded,
   isInScope,
 } from "./sync";
-import { ConfirmSyncModal } from "./confirm-modal";
+import { ConfirmSyncModal, FirstSyncModal } from "./confirm-modal";
+import { historyBinding, historyStillValid, type FirstSyncInfo } from "./first-sync";
+import { SETUP_ACTION, parseSetupParams, redeemSetupCode, setupSituation } from "./setup-link";
+import { SetupConfirmModal } from "./setup-modal";
 
 /**
  * One persisted sync outcome — the postmortem trail. Newest first, capped at
@@ -38,6 +41,9 @@ export interface SyncLogEntry {
 interface PluginData {
   settings: VaultBridgeSettings;
   lastKnownIndex?: VaultIndex;
+  /** Fingerprint of the (relay URL, token) the last-known index belongs to.
+   *  See first-sync.ts. Absent in data saved before 0.10.0. */
+  historyFor?: string;
   syncLog?: SyncLogEntry[];
   // Older versions stored a slimmer "manifest" here. Field kept only so we
   // can detect and discard it on load.
@@ -53,6 +59,9 @@ const EMPTY_INDEX: VaultIndex = {
 export default class VaultBridgePlugin extends Plugin {
   settings!: VaultBridgeSettings;
   private lastKnownIndex: VaultIndex = EMPTY_INDEX;
+  private historyFor: string | undefined;
+  // Only one first-sync Notice per session from background syncs.
+  private firstSyncNotified = false;
   private engine!: SyncEngine;
   private statusBarItem!: HTMLElement;
   private syncTimer: number | null = null;
@@ -115,9 +124,17 @@ export default class VaultBridgePlugin extends Plugin {
       callback: () => this.showSyncLog(),
     });
 
+    // obsidian://vault-bridge-setup?relay=…&code=… — from a setup link page.
+    this.registerObsidianProtocolHandler(SETUP_ACTION, (params) => {
+      this.handleSetupLink(params).catch((err) => {
+        console.error("[VaultBridge] Setup link failed:", err);
+        new Notice("Vault Bridge: setup didn't finish. Tap the link again, or ask for a new one.");
+      });
+    });
+
     this.addCommand({
       id: "initial-upload",
-      name: "Initial upload (push all files to R2)",
+      name: "Upload this vault to an empty cloud vault",
       callback: () => this.initialUpload(),
     });
 
@@ -186,6 +203,7 @@ export default class VaultBridgePlugin extends Plugin {
     // plugin versions is intentionally not migrated — its shape is leaner
     // than the new index, and the plugin's next sync will rebuild fresh.
     this.lastKnownIndex = data.lastKnownIndex ?? EMPTY_INDEX;
+    this.historyFor = data.historyFor;
     this.syncLog = data.syncLog ?? [];
   }
 
@@ -193,6 +211,7 @@ export default class VaultBridgePlugin extends Plugin {
     const data: PluginData = {
       settings: this.settings,
       lastKnownIndex: this.lastKnownIndex,
+      historyFor: this.historyFor,
       syncLog: this.syncLog,
     };
     await this.saveData(data);
@@ -217,6 +236,27 @@ export default class VaultBridgePlugin extends Plugin {
     const text = message ? `${icon} ${message}` : icon;
     this.statusBarItem.setText(`VB ${text}`);
     this.statusBarItem.title = `Vault Bridge: ${status}${message ? " — " + message : ""}`;
+  }
+
+  /**
+   * Make sure the sync history belongs to the current relay URL and token.
+   * If either changed, forget the history: diffing a new token's vault against
+   * the old one's history would delete local files missing from the new vault.
+   * The next sync is then a first sync, which asks before combining anything.
+   * Returns true when the history was reset.
+   */
+  private async checkHistoryBinding(): Promise<boolean> {
+    const current = await historyBinding(this.settings.relayUrl, this.settings.token);
+    if (this.historyFor === current) return false;
+    const reset = !historyStillValid(this.historyFor, current);
+    if (reset) {
+      this.lastKnownIndex = EMPTY_INDEX;
+      this.firstSyncNotified = false;
+      console.info("[VaultBridge] Token or relay changed: sync history cleared for this vault.");
+    }
+    this.historyFor = current;
+    await this.savePluginData();
+    return reset;
   }
 
   /** True when both relay URL and token are set — the minimum needed to talk to a relay. */
@@ -258,7 +298,13 @@ export default class VaultBridgePlugin extends Plugin {
     const startedAt = Date.now();
     const trigger = opts.interactive ? "manual" : "auto";
     try {
+      await this.checkHistoryBinding();
       const result = await this.engine.sync({
+        confirmFirstSync: async (info) => {
+          if (opts.interactive) return this.confirmFirstSync(info);
+          this.notifyFirstSync(info);
+          return false;
+        },
         confirmLargeSync: async (summary) => {
           if (opts.interactive) return this.confirmLargeSync(summary);
           this.notifyBlockedSync(summary);
@@ -287,7 +333,9 @@ export default class VaultBridgePlugin extends Plugin {
         deletedLocal: result.deletedLocal,
         deletedRemote: result.deletedRemote,
         conflicts: result.conflicts,
-        errors: result.errors.slice(0, 10),
+        errors: result.firstSyncBlocked
+          ? [`first sync: the cloud vault already has ${result.firstSyncBlocked.remoteFiles} files; waiting for confirmation`]
+          : result.errors.slice(0, 10),
         planned: result.planned,
       });
       if (result.aborted) return;
@@ -344,6 +392,23 @@ export default class VaultBridgePlugin extends Plugin {
         resolve
       ).open();
     });
+  }
+
+  /** Ask whether a token's existing cloud vault is this vault's own. */
+  private confirmFirstSync(info: FirstSyncInfo): Promise<boolean> {
+    return new Promise((resolve) => {
+      new FirstSyncModal(this.app, info, resolve).open();
+    });
+  }
+
+  /** One Notice per session when a background sync meets an unconfirmed first sync. */
+  private notifyFirstSync(info: FirstSyncInfo): void {
+    if (this.firstSyncNotified) return;
+    this.firstSyncNotified = true;
+    new Notice(
+      `Vault Bridge: your token already has a cloud vault with ${info.remoteFiles} files. Nothing has synced yet. Run "Sync now" to check it's yours before anything is combined.`,
+      15_000
+    );
   }
 
   /** One-time Notice when a background sync is paused by the guardrail. */
@@ -406,6 +471,41 @@ export default class VaultBridgePlugin extends Plugin {
     );
   }
 
+  /**
+   * A setup link was opened. Confirm (showing the server), swap the single-use
+   * code for the token, save, then run a manual sync: the token change clears
+   * any old sync history, so if the cloud vault already has files the person
+   * is asked "Is this your vault?" before anything is combined.
+   */
+  private async handleSetupLink(params: Record<string, string>): Promise<void> {
+    const parsed = parseSetupParams(params);
+    if ("error" in parsed) {
+      new Notice(`Vault Bridge: ${parsed.error}`, 10_000);
+      return;
+    }
+    const situation = setupSituation(this.settings, parsed.relayUrl);
+    const connect = await new Promise<boolean>((resolve) =>
+      new SetupConfirmModal(this.app, parsed.host, this.app.vault.getName(), situation, resolve).open()
+    );
+    if (!connect) return;
+
+    if (this.syncInProgress) {
+      new Notice("Vault Bridge: a sync is running. Tap the link again in a moment.");
+      return;
+    }
+    const outcome = await redeemSetupCode(parsed.relayUrl, parsed.code);
+    if (!outcome.ok) {
+      new Notice(`Vault Bridge: ${outcome.message}`, 15_000);
+      return;
+    }
+    this.settings.relayUrl = parsed.relayUrl;
+    this.settings.token = outcome.token;
+    this.settings.enabled = true;
+    await this.saveSettings();
+    new Notice("Vault Bridge: you're all set. Your vault is connected.", 10_000);
+    await this.syncNow({ interactive: true });
+  }
+
   async initialUpload(): Promise<void> {
     if (!this.isConfigured()) {
       new Notice("Vault Bridge: set the relay URL and token in settings first.");
@@ -418,8 +518,13 @@ export default class VaultBridgePlugin extends Plugin {
 
     this.syncInProgress = true;
     try {
+      await this.checkHistoryBinding();
       const result = await this.engine.initialUpload();
-      new Notice(`Vault Bridge: uploaded ${result.pushed} files to R2.`);
+      new Notice(
+        `Vault Bridge: uploaded ${result.pushed} files.${
+          result.skipped ? ` ${result.skipped} were already in the cloud and left alone.` : ""
+        }`
+      );
     } catch (err) {
       console.error("[VaultBridge] Initial upload failed:", err);
       new Notice(`Vault Bridge upload failed: ${err}`);
@@ -543,6 +648,15 @@ export default class VaultBridgePlugin extends Plugin {
         () => this.flushPendingMoves().catch(console.error),
         1000
       );
+      return;
+    }
+
+    // Moves act on the cloud vault directly. With no sync history for this
+    // token (new, or the token changed), the first full sync, which asks
+    // before combining vaults, must run before any rename touches the cloud.
+    await this.checkHistoryBinding();
+    if (Object.keys(this.lastKnownIndex.files ?? {}).length === 0) {
+      this.pendingMoves.clear();
       return;
     }
 

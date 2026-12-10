@@ -28,6 +28,7 @@ import {
   type FileIndexEntry,
   type VaultIndex,
 } from "./index-format";
+import { describeFirstSync, needsFirstSyncCheck, type FirstSyncInfo } from "./first-sync";
 
 export type { FileIndexEntry, VaultIndex } from "./index-format";
 
@@ -48,6 +49,11 @@ export interface SyncResult {
   deferred: boolean;
   /** The plan the guardrail blocked; present only when aborted. */
   planned?: SyncSummary;
+  /** Present when aborted because a first sync met a cloud vault that already
+   *  has files and nobody confirmed it is this vault's own. */
+  firstSyncBlocked?: FirstSyncInfo;
+  /** initialUpload only: files left alone because the cloud already had them. */
+  skipped?: number;
 }
 
 /** Counts of what a sync is about to do, computed before anything mutates. */
@@ -70,6 +76,13 @@ export interface MoveBatchResult {
 }
 
 export interface SyncOptions {
+  /**
+   * Called on a first sync (no history on this device for this token) when
+   * the cloud vault already has files. Return true only when the person has
+   * confirmed it is their vault; false — or omitting the callback — aborts
+   * with nothing applied. See first-sync.ts.
+   */
+  confirmFirstSync?: (info: FirstSyncInfo) => Promise<boolean>;
   /**
    * Called when the planned diff exceeds settings.largeSyncThreshold.
    * Return true to apply anyway; returning false — or omitting the callback —
@@ -621,6 +634,23 @@ export class SyncEngine {
       const remoteFiles = remote.files ?? {};
       const lastFiles = lastKnown.files ?? {};
 
+      // --- First-sync check: never combine this vault with a cloud vault
+      // that already has files until the person says it is theirs. Nothing
+      // has been applied yet, so aborting is free.
+      if (needsFirstSyncCheck(lastFiles, remoteFiles)) {
+        const info = describeFirstSync(remoteFiles, local.size);
+        const ok = opts.confirmFirstSync ? await opts.confirmFirstSync(info) : false;
+        if (!ok) {
+          result.aborted = true;
+          result.firstSyncBlocked = info;
+          this.onStatusChange(
+            "error",
+            `Sync paused: this token's cloud vault already has ${info.remoteFiles} files — run "Sync now" to confirm`
+          );
+          return result;
+        }
+      }
+
       const allPaths = new Set([
         ...local.keys(),
         ...Object.keys(remoteFiles),
@@ -860,8 +890,13 @@ export class SyncEngine {
   }
 
   /**
-   * Initial upload — push every local file to R2 without comparing.
-   * Use once when first connecting a vault. Builds and pushes the full index.
+   * Initial upload — push every local file to an EMPTY cloud vault.
+   *
+   * Refuses when the cloud already has files (use sync(), which asks before
+   * combining vaults), and every PUT is create-only (If-None-Match: *), so a
+   * cloud file is never overwritten even if one appears mid-upload. Skipped
+   * files are left out of last-known, so the next sync treats them as a
+   * conflict (cloud wins, local kept as .conflict.md) rather than a pull.
    */
   async initialUpload(): Promise<SyncResult> {
     const result: SyncResult = {
@@ -878,6 +913,14 @@ export class SyncEngine {
     this.onStatusChange("syncing", "Initial upload...");
 
     try {
+      const { index: remote } = await this.fetchRemoteIndex();
+      const remoteCount = Object.keys(remote.files ?? {}).length;
+      if (remoteCount > 0) {
+        throw new Error(
+          `this token's cloud vault already has ${remoteCount} files. Use "Sync now" instead; it asks before combining vaults.`
+        );
+      }
+
       const local = await this.buildLocalIndex();
       const newRemoteFiles: Record<string, FileIndexEntry> = {};
 
@@ -888,7 +931,13 @@ export class SyncEngine {
         try {
           const file = this.app.vault.getAbstractFileByPath(path) as TFile;
           const content = await this.app.vault.read(file);
-          await this.pushFile(path, content);
+          try {
+            await this.pushFile(path, content, { ifNoneMatch: "*" });
+          } catch (err) {
+            if (!(err instanceof PreconditionFailedError)) throw err;
+            result.skipped = (result.skipped ?? 0) + 1; // already in the cloud: never overwrite
+            continue;
+          }
           newRemoteFiles[path] = entry;
           result.pushed++;
           i++;
@@ -910,7 +959,10 @@ export class SyncEngine {
       };
       await this.saveLastKnown(index);
 
-      this.onStatusChange("synced", `Uploaded ${result.pushed} files`);
+      this.onStatusChange(
+        "synced",
+        `Uploaded ${result.pushed} files${result.skipped ? ` (${result.skipped} already in the cloud, left alone)` : ""}`
+      );
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

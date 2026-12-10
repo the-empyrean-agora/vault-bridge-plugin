@@ -184,7 +184,7 @@ export class VaultBridgeSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Initial upload")
       .setDesc(
-        "Push every file in this vault to R2. Use once when first connecting a vault."
+        "Upload every file in this vault to an empty cloud vault. It won't run if your token's cloud vault already has files, and it never overwrites a cloud file. Usually not needed: the first sync uploads everything too."
       )
       .addButton((btn) =>
         btn
