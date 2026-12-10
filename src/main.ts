@@ -14,7 +14,14 @@ import {
 } from "./sync";
 import { ConfirmSyncModal, FirstSyncModal } from "./confirm-modal";
 import { historyBinding, historyStillValid, type FirstSyncInfo } from "./first-sync";
-import { SETUP_ACTION, parseSetupParams, redeemSetupCode, setupSituation } from "./setup-link";
+import {
+  SETUP_ACTION,
+  type SetupParams,
+  parsePastedSetup,
+  parseSetupParams,
+  redeemSetupCode,
+  setupSituation,
+} from "./setup-link";
 import { SetupConfirmModal } from "./setup-modal";
 
 /**
@@ -260,7 +267,7 @@ export default class VaultBridgePlugin extends Plugin {
   }
 
   /** True when both relay URL and token are set — the minimum needed to talk to a relay. */
-  private isConfigured(): boolean {
+  isConfigured(): boolean {
     return Boolean(this.settings.relayUrl && this.settings.token);
   }
 
@@ -478,25 +485,36 @@ export default class VaultBridgePlugin extends Plugin {
    * is asked "Is this your vault?" before anything is combined.
    */
   private async handleSetupLink(params: Record<string, string>): Promise<void> {
-    const parsed = parseSetupParams(params);
+    await this.connectWithSetup(parseSetupParams(params));
+  }
+
+  /**
+   * A setup code (or setup link) was pasted into settings. Same flow as a
+   * tapped link. Returns true once the vault is connected.
+   */
+  async connectWithPastedSetup(text: string): Promise<boolean> {
+    return this.connectWithSetup(parsePastedSetup(text));
+  }
+
+  private async connectWithSetup(parsed: SetupParams | { error: string }): Promise<boolean> {
     if ("error" in parsed) {
       new Notice(`Vault Bridge: ${parsed.error}`, 10_000);
-      return;
+      return false;
     }
     const situation = setupSituation(this.settings, parsed.relayUrl);
     const connect = await new Promise<boolean>((resolve) =>
       new SetupConfirmModal(this.app, parsed.host, this.app.vault.getName(), situation, resolve).open()
     );
-    if (!connect) return;
+    if (!connect) return false;
 
     if (this.syncInProgress) {
-      new Notice("Vault Bridge: a sync is running. Tap the link again in a moment.");
-      return;
+      new Notice("Vault Bridge: a sync is running. Try again in a moment.");
+      return false;
     }
     const outcome = await redeemSetupCode(parsed.relayUrl, parsed.code);
     if (!outcome.ok) {
       new Notice(`Vault Bridge: ${outcome.message}`, 15_000);
-      return;
+      return false;
     }
     this.settings.relayUrl = parsed.relayUrl;
     this.settings.token = outcome.token;
@@ -504,6 +522,7 @@ export default class VaultBridgePlugin extends Plugin {
     await this.saveSettings();
     new Notice("Vault Bridge: you're all set. Your vault is connected.", 10_000);
     await this.syncNow({ interactive: true });
+    return true;
   }
 
   async initialUpload(): Promise<void> {

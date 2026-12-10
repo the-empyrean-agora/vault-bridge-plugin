@@ -37,11 +37,11 @@ export class SetupConfirmModal extends Modal {
 
     if (this.situation === "replace-same-relay") {
       contentEl.createEl("p", {
-        text: "This vault is already connected. Connecting replaces its access token. Only continue if you were expecting a new link.",
+        text: "This vault is already connected. Connecting replaces its access token. Only continue if you were expecting a new setup code.",
       });
     } else if (this.situation === "replace-other-relay") {
       contentEl.createEl("p", {
-        text: "Careful: this vault is already connected to a different server. Only continue if the person who set you up sent this link and told you to switch.",
+        text: "Careful: this vault is already connected to a different server. Only continue if the person who set you up sent you this setup code and told you to switch.",
       });
     }
     contentEl.createEl("p", {

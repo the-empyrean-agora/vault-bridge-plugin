@@ -88,11 +88,13 @@ In normal use, conflicts are extremely rare:
 
 If a true conflict happens — same file modified both locally and in R2 since the last sync — the **R2 version wins** and your local version is saved as `<filename>.conflict.md`. You can review and merge manually.
 
-## Setup link
+## Setup code
 
-Instead of typing the relay URL and token, your admin can send you a **setup link** (by email or text). Open it on the device with your vault, make sure Obsidian is open, and tap **Open in Obsidian**. The plugin asks you to confirm the server's address, then connects the vault and runs its first sync. The link works once and expires; it never contains your token. If you didn't expect a link, or don't recognise the address, choose Cancel and nothing changes.
+Instead of typing the relay URL and token, your admin can send you a **setup code** (by email or text): a long run of letters and numbers starting `vb`. In Obsidian, open **Settings → Vault Bridge**, paste it into **Setup code** and tap **Connect**. The plugin asks you to confirm the server's address, then connects the vault and runs its first sync. The code works once and expires; it never contains your token. If you didn't expect a code, or don't recognise the address, choose Cancel and nothing changes.
 
-Admins: `tokens-cli setup-link <token> [--days N]` in the relay repo mints the link.
+The same thing also comes as a **setup link** (`https://<relay>/setup/…`), whose page has an **Open in Obsidian** button. Some browsers flag that page as suspicious, so the code is the recommended way; pasting the link into the Setup code box works too.
+
+Admins: `tokens-cli setup-link <token> [--days N]` in the relay repo prints the code, the link and a ready-to-send message.
 
 ## First sync
 

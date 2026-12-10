@@ -58,6 +58,38 @@ export class VaultBridgeSettingTab extends PluginSettingTab {
       text: "Sync your vault to Cloudflare R2 so Claude.ai can read and write to it from any device, even when this machine is off.",
     });
 
+    // Setup code: the easy way in. Fills in Token and Relay URL below.
+    let pasted = "";
+    let connecting = false;
+    new Setting(containerEl)
+      .setName("Setup code")
+      .setDesc(
+        this.plugin.isConfigured()
+          ? "Got a new setup code? Paste it here and tap Connect. This replaces the connection below."
+          : "Paste the setup code you were sent, then tap Connect."
+      )
+      .addText((text) =>
+        text.setPlaceholder("vb…").onChange((value) => {
+          pasted = value;
+        })
+      )
+      .addButton((button) =>
+        button
+          .setButtonText("Connect")
+          .setCta()
+          .onClick(async () => {
+            if (connecting) return;
+            connecting = true;
+            button.setDisabled(true);
+            try {
+              if (await this.plugin.connectWithPastedSetup(pasted)) this.display();
+            } finally {
+              connecting = false;
+              button.setDisabled(false);
+            }
+          })
+      );
+
     new Setting(containerEl)
       .setName("Enabled")
       .setDesc("Toggle Vault Bridge sync on/off without uninstalling.")
