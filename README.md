@@ -93,6 +93,16 @@ A sync never overwrites or deletes a note you've typed in during the last minute
 
 **Run only one sync between your devices.** If Obsidian Sync (or iCloud, OneDrive or similar) already copies the vault between two machines, turn Vault Bridge on for just one of them. With both running, each can deliver a different half-typed version of the same note, which causes constant conflicts.
 
+## Attachments
+
+From 0.11.0, images, PDFs, spreadsheets and every other file that isn't a note sync exactly as they are, byte for byte. Earlier versions read every file as text, which ruined anything that wasn't text once it reached the cloud.
+
+- **Repair is automatic.** The first sync after updating re-uploads each attachment from the device that still has the real file, replacing the ruined cloud copy. Other devices then download the repaired file. A vault with more attachments than the large-sync limit asks you to confirm that first sync.
+- **Update every device.** A device still on an older version can't download attachments or change them in the cloud; it shows a sync error for those files until it is updated. Notes sync as usual.
+- **The server must be up to date too.** If it isn't, attachments are left alone on both sides and the status bar says how many were not synced.
+- **Files over 25 MB are not synced.** The status bar says how many were left out.
+- **Conflict copies keep their extension**, so they still open: `photo.conflict.jpg`, then `photo.2.conflict.jpg`.
+
 ## Setup code
 
 Instead of typing the relay URL and token, your admin can send you a **setup code** (by email or text): a long run of letters and numbers starting `vb`. In Obsidian, open **Settings → Vault Bridge**, paste it into **Setup code** and tap **Connect**. The plugin asks you to confirm the server's address, then connects the vault and runs its first sync. The code works once and expires; it never contains your token. If you didn't expect a code, or don't recognise the address, choose Cancel and nothing changes.

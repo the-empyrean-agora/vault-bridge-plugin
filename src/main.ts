@@ -369,7 +369,7 @@ export default class VaultBridgePlugin extends Plugin {
       }
       if (result.conflicts > 0) {
         new Notice(
-          `Vault Bridge: ${result.conflicts} conflict(s). See .conflict.md files.`
+          `Vault Bridge: ${result.conflicts} conflict(s). The cloud version was kept; yours is saved beside it as a conflict copy.`
         );
       }
     } catch (err) {

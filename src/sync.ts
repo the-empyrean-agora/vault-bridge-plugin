@@ -15,6 +15,9 @@
  *
  * Conflict policy: R2 wins. Local conflicting version saved as `<name>.conflict.md`.
  *
+ * Notes are read and written as text; every other file as raw bytes, so
+ * attachments arrive exactly as they left (see file-kind.ts).
+ *
  * The index is stored locally in the plugin's data.json (via main.ts) and in R2
  * at `{userPrefix}/_vault-bridge-index.json`. The Worker maintains entries on
  * write_file/delete_file calls so Claude's writes propagate without waiting for
@@ -29,6 +32,16 @@ import {
   type VaultIndex,
 } from "./index-format";
 import { describeFirstSync, needsFirstSyncCheck, type FirstSyncInfo } from "./first-sync";
+import {
+  MAX_FILE_BYTES,
+  conflictCopyPath,
+  contentTypeFor,
+  hashContent,
+  isTextPath,
+  isTextReadingOf,
+  sameContent,
+  type Content,
+} from "./file-kind";
 
 export type { FileIndexEntry, VaultIndex } from "./index-format";
 
@@ -57,6 +70,10 @@ export interface SyncResult {
   held: number;
   /** initialUpload only: files left alone because the cloud already had them. */
   skipped?: number;
+  /** Attachments left out because the relay is too old to store them intact. */
+  attachmentsSkipped?: number;
+  /** Files left out because they are over MAX_FILE_BYTES. */
+  tooLarge?: number;
 }
 
 /** Counts of what a sync is about to do, computed before anything mutates. */
@@ -142,12 +159,18 @@ class NoteHeldError extends Error {
   }
 }
 
-async function sha256(content: string): Promise<string> {
-  const buf = new TextEncoder().encode(content);
-  const hash = await crypto.subtle.digest("SHA-256", buf);
-  return Array.from(new Uint8Array(hash))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+/**
+ * A last-known entry whose hash, size and modified time are of this device's
+ * own bytes. While the file's size and modified time still match, the next
+ * sync reuses the hash instead of reading the file. Kept on this device only.
+ */
+type ByteHashedEntry = FileIndexEntry & { byteHash?: true };
+
+/** The relay sets this on `/sync/index`, and the plugin on every request: "I store / send real bytes". */
+const BINARY_HEADER = "X-Vault-Bridge-Binary";
+
+function byteLength(content: Content): number {
+  return typeof content === "string" ? new TextEncoder().encode(content).length : content.byteLength;
 }
 
 export function isExcluded(path: string, excluded: string[]): boolean {
@@ -251,6 +274,16 @@ function summarise(ops: PlannedOp[]): SyncSummary {
   return s;
 }
 
+/** What a scan of the local vault found. */
+interface LocalScan {
+  /** Every file this sync can carry, with its index entry. */
+  files: Map<string, FileIndexEntry>;
+  /** Attachments left out because the relay can't store them intact. */
+  attachments: Set<string>;
+  /** Files left out because they are over MAX_FILE_BYTES. */
+  tooLarge: Set<string>;
+}
+
 // --- Sync engine ---
 
 export class SyncEngine {
@@ -269,8 +302,11 @@ export class SyncEngine {
    * sync metadata (hash/modified/size) plus everything needed for search,
    * backlinks, tags, and previews.
    */
-  private async buildLocalIndex(): Promise<Map<string, FileIndexEntry>> {
-    const local = new Map<string, FileIndexEntry>();
+  private async buildLocalIndex(
+    lastFiles: Record<string, FileIndexEntry>,
+    binaryOk: boolean
+  ): Promise<LocalScan> {
+    const scan: LocalScan = { files: new Map(), attachments: new Set(), tooLarge: new Set() };
     const files = this.app.vault.getFiles();
 
     for (const file of files) {
@@ -278,30 +314,64 @@ export class SyncEngine {
       if (!isInScope(file.path, this.settings.scopedFolders)) continue;
 
       try {
-        const content = await this.app.vault.read(file);
-        const hash = await sha256(content);
-        const filename = file.path.split("/").pop() ?? file.path;
-        local.set(
+        if (isTextPath(file.path)) {
+          const content = await this.app.vault.read(file);
+          scan.files.set(
+            file.path,
+            this.entryFor(file.path, content, await hashContent(content), new Date(file.stat.mtime).toISOString(), file.stat.size)
+          );
+          continue;
+        }
+        if (!binaryOk) {
+          scan.attachments.add(file.path);
+          continue;
+        }
+        if (file.stat.size > MAX_FILE_BYTES) {
+          scan.tooLarge.add(file.path);
+          continue;
+        }
+        const modified = new Date(file.stat.mtime).toISOString();
+        const k: ByteHashedEntry | undefined = lastFiles[file.path];
+        if (k?.byteHash && k.size === file.stat.size && k.modified === modified) {
+          scan.files.set(file.path, k);
+          continue;
+        }
+        const content = await this.app.vault.readBinary(file);
+        scan.files.set(
           file.path,
-          parseFile(
-            content,
-            hash,
-            new Date(file.stat.mtime).toISOString(),
-            file.stat.size,
-            filename
-          )
+          this.entryFor(file.path, content, await hashContent(content), modified, content.byteLength, true)
         );
       } catch (err) {
         console.warn(`[VaultBridge] Failed to read ${file.path}:`, err);
       }
     }
 
-    return local;
+    return scan;
+  }
+
+  /**
+   * The index entry for a file's content. Notes are parsed for search; other
+   * files are opaque. `own` marks a byte-hashed entry whose size and modified
+   * time are this device's (see ByteHashedEntry).
+   */
+  private entryFor(
+    path: string,
+    content: Content,
+    hash: string,
+    modified: string,
+    size: number,
+    own = false
+  ): FileIndexEntry {
+    const filename = path.split("/").pop() ?? path;
+    if (typeof content === "string") return parseFile(content, hash, modified, size, filename);
+    const entry: ByteHashedEntry = parseFile("", hash, modified, size, filename);
+    if (own) entry.byteHash = true;
+    return entry;
   }
 
   /** Auth for every relay call — the token travels as a Bearer header, never in the URL. */
   private authHeaders(): Record<string, string> {
-    return { Authorization: `Bearer ${this.settings.token}` };
+    return { Authorization: `Bearer ${this.settings.token}`, [BINARY_HEADER]: "1" };
   }
 
   /**
@@ -315,6 +385,8 @@ export class SyncEngine {
   private async fetchRemoteIndex(): Promise<{
     index: VaultIndex;
     remoteWriteActive: boolean;
+    /** The relay stores files byte for byte. False for a relay from before 0.11. */
+    binaryOk: boolean;
   }> {
     const url = `${this.settings.relayUrl}/sync/index`;
     return withRetry(async () => {
@@ -325,9 +397,11 @@ export class SyncEngine {
       const headers = resp.headers ?? {};
       const lease =
         headers["x-remote-write-active"] ?? headers["X-Remote-Write-Active"];
+      const binary = headers[BINARY_HEADER.toLowerCase()] ?? headers[BINARY_HEADER];
       return {
         index: resp.json as VaultIndex,
         remoteWriteActive: lease === "1",
+        binaryOk: binary === "1",
       };
     });
   }
@@ -335,14 +409,14 @@ export class SyncEngine {
   /**
    * Download a file from R2.
    */
-  private async pullFile(path: string): Promise<string> {
+  private async pullFile(path: string): Promise<Content> {
     const url = `${this.settings.relayUrl}/sync/files/${encodeURI(path)}`;
     return withRetry(async () => {
       const resp = await requestUrl({ url, method: "GET", headers: this.authHeaders(), throw: false });
       if (resp.status < 200 || resp.status >= 300) {
         throw new Error(`Failed to pull ${path}: ${resp.status}`);
       }
-      return resp.text;
+      return isTextPath(path) ? resp.text : resp.arrayBuffer;
     });
   }
 
@@ -354,13 +428,13 @@ export class SyncEngine {
    */
   private async pushFile(
     path: string,
-    content: string,
+    content: Content,
     opts: { ifMatch?: string; ifNoneMatch?: string } = {}
   ): Promise<void> {
     const url = `${this.settings.relayUrl}/sync/files/${encodeURI(path)}`;
     await withRetry(async () => {
       const headers: Record<string, string> = {
-        "Content-Type": "text/markdown",
+        "Content-Type": contentTypeFor(path),
         ...this.authHeaders(),
       };
       if (opts.ifMatch) headers["If-Match"] = opts.ifMatch;
@@ -519,50 +593,64 @@ export class SyncEngine {
     newLastKnown: Record<string, FileIndexEntry>
   ): Promise<void> {
     const remoteContent = await this.adoptRemote(path, result);
-    const filename = path.split("/").pop() ?? path;
-    const hash = await sha256(remoteContent);
-    const size = new TextEncoder().encode(remoteContent).length;
-    newLastKnown[path] = parseFile(
+    newLastKnown[path] = this.entryFor(
+      path,
       remoteContent,
-      hash,
+      await hashContent(remoteContent),
       new Date().toISOString(),
-      size,
-      filename
+      byteLength(remoteContent)
     );
     result.pulled++;
   }
 
   /**
-   * R2 wins: replace the local note with the remote one, first saving the
-   * local text as `.conflict.md` if it differs. Returns the remote content.
+   * R2 wins: replace the local file with the remote one, first saving the
+   * local version as a conflict copy if it differs. Returns the remote content.
    */
-  private async adoptRemote(path: string, result: SyncResult): Promise<string> {
+  private async adoptRemote(path: string, result: SyncResult): Promise<Content>;
+  /**
+   * With `repair`, returns null and changes nothing when the cloud's copy is
+   * this device's attachment as an older version ruined it: the caller pushes
+   * the local file over it instead.
+   */
+  private async adoptRemote(path: string, result: SyncResult, opts: { repair: true }): Promise<Content | null>;
+  private async adoptRemote(
+    path: string,
+    result: SyncResult,
+    opts: { repair?: boolean } = {}
+  ): Promise<Content | null> {
     if (this.isInUse(path)) throw new NoteHeldError(path);
     const remoteContent = await this.pullFile(path);
     const localContent = await this.readLocalFileIfExists(path);
-    if (localContent !== null && localContent !== remoteContent) {
-      if (this.isInUse(path)) throw new NoteHeldError(path);
-      await this.saveConflictCopy(path, localContent);
+    if (localContent === null || sameContent(localContent, remoteContent)) {
       await this.replaceLocalFile(path, remoteContent, localContent);
-      result.conflicts++;
-    } else {
-      await this.replaceLocalFile(path, remoteContent, localContent);
+      return remoteContent;
     }
+    if (typeof localContent !== "string" && typeof remoteContent !== "string") {
+      // A ruined copy of the same attachment isn't a second version of it.
+      if (opts.repair && isTextReadingOf(remoteContent, localContent)) return null;
+      if (isTextReadingOf(localContent, remoteContent)) {
+        await this.replaceLocalFile(path, remoteContent, localContent);
+        return remoteContent;
+      }
+    }
+    if (this.isInUse(path)) throw new NoteHeldError(path);
+    await this.saveConflictCopy(path, localContent);
+    await this.replaceLocalFile(path, remoteContent, localContent);
+    result.conflicts++;
     return remoteContent;
   }
 
   /**
-   * Save `content` beside the note as `<name>.conflict.md`. An earlier copy is
-   * never overwritten: a second conflict on the same note goes to
-   * `<name>.2.conflict.md`, then `.3.`, and so on. Skipped if a copy already
-   * holds this exact text. Every name ends in `.conflict.md`, which is what
-   * the relay matches to keep copies out of search.
+   * Save `content` beside the file as a conflict copy (names: conflictCopyPath).
+   * An earlier copy is never overwritten: a second conflict on the same file
+   * gets the next number. Skipped if a copy already holds this exact content.
    */
-  private async saveConflictCopy(path: string, content: string): Promise<void> {
+  private async saveConflictCopy(path: string, content: Content): Promise<void> {
     for (let n = 1; ; n++) {
-      const copyPath = n === 1 ? `${path}.conflict.md` : `${path}.${n}.conflict.md`;
+      const copyPath = conflictCopyPath(path, n);
       const existing = await this.readLocalFileIfExists(copyPath);
-      if (existing === content) return;
+      if (existing !== null && sameContent(existing, content)) return;
       if (existing === null) {
         await this.writeLocalFile(copyPath, content);
         return;
@@ -578,14 +666,23 @@ export class SyncEngine {
    */
   private async replaceLocalFile(
     path: string,
-    content: string,
-    expected: string | null
+    content: Content,
+    expected: Content | null
   ): Promise<void> {
     if (this.isInUse(path)) throw new NoteHeldError(path);
     const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
     if (!(file instanceof TFile)) {
       if (expected !== null) throw new NoteHeldError(path); // deleted mid-sync
       await this.writeLocalFile(path, content);
+      return;
+    }
+    if (typeof content !== "string") {
+      // No one-step check-and-write exists for bytes; re-reading just before
+      // the write is as close as it gets. Attachments aren't typed in.
+      const current = await this.app.vault.readBinary(file);
+      const unchanged = expected !== null && typeof expected !== "string" && sameContent(current, expected);
+      if (!unchanged && !sameContent(current, content)) throw new NoteHeldError(path);
+      await this.app.vault.modifyBinary(file, content);
       return;
     }
     let ok = false;
@@ -603,9 +700,9 @@ export class SyncEngine {
   private async readPlannedFile(
     path: string,
     plannedHash: string | undefined
-  ): Promise<string | null> {
+  ): Promise<Content | null> {
     const content = await this.readLocalFileIfExists(path);
-    const hash = content === null ? undefined : await sha256(content);
+    const hash = content === null ? undefined : await hashContent(content);
     if (hash !== plannedHash) throw new NoteHeldError(path);
     return content;
   }
@@ -613,7 +710,7 @@ export class SyncEngine {
   /**
    * Write content to a local file (creating parent folders if needed).
    */
-  private async writeLocalFile(path: string, content: string): Promise<void> {
+  private async writeLocalFile(path: string, content: Content): Promise<void> {
     const normalised = normalizePath(path);
     const existing = this.app.vault.getAbstractFileByPath(normalised);
 
@@ -626,7 +723,10 @@ export class SyncEngine {
       }
     }
 
-    if (existing instanceof TFile) {
+    if (typeof content !== "string") {
+      if (existing instanceof TFile) await this.app.vault.modifyBinary(existing, content);
+      else await this.app.vault.createBinary(normalised, content);
+    } else if (existing instanceof TFile) {
       await this.app.vault.modify(existing, content);
     } else {
       await this.app.vault.create(normalised, content);
@@ -657,25 +757,24 @@ export class SyncEngine {
     if (!(file instanceof TFile)) {
       throw new Error(`Local file not found: ${path}`);
     }
-    const content = await this.app.vault.read(file);
+    const modified = new Date(file.stat.mtime).toISOString();
+    if (isTextPath(path)) {
+      const content = await this.app.vault.read(file);
+      await this.pushFile(path, content, opts);
+      return this.entryFor(path, content, await hashContent(content), modified, file.stat.size);
+    }
+    const content = await this.app.vault.readBinary(file);
     await this.pushFile(path, content, opts);
-    const hash = await sha256(content);
-    const filename = path.split("/").pop() ?? path;
-    return parseFile(
-      content,
-      hash,
-      new Date(file.stat.mtime).toISOString(),
-      file.stat.size,
-      filename
-    );
+    return this.entryFor(path, content, await hashContent(content), modified, content.byteLength, true);
   }
 
   /**
    * Read a local file's content, or null if there's no such file.
    */
-  private async readLocalFileIfExists(path: string): Promise<string | null> {
+  private async readLocalFileIfExists(path: string): Promise<Content | null> {
     const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
-    return file instanceof TFile ? await this.app.vault.read(file) : null;
+    if (!(file instanceof TFile)) return null;
+    return isTextPath(path) ? await this.app.vault.read(file) : await this.app.vault.readBinary(file);
   }
 
   /**
@@ -703,7 +802,7 @@ export class SyncEngine {
     try {
       // Fetch remote first: if a remote-write lease is active, a background
       // sync steps aside before paying for the full local vault scan.
-      const { index: remote, remoteWriteActive } = await this.fetchRemoteIndex();
+      const { index: remote, remoteWriteActive, binaryOk } = await this.fetchRemoteIndex();
       if (remoteWriteActive && opts.deferOnRemoteWrite) {
         result.deferred = true;
         this.onStatusChange("idle", "Sync deferred — remote write in progress");
@@ -712,11 +811,11 @@ export class SyncEngine {
 
       // --- Phase 1: plan. Three-way comparison (local now, remote now,
       // last-known synced state) classifying every path. No mutations here.
-      const local = await this.buildLocalIndex();
       const lastKnown = await this.loadLastKnown();
-
       const remoteFiles = remote.files ?? {};
       const lastFiles = lastKnown.files ?? {};
+      const scan = await this.buildLocalIndex(lastFiles, binaryOk);
+      const local = scan.files;
 
       // --- First-sync check: never combine this vault with a cloud vault
       // that already has files until the person says it is theirs. Nothing
@@ -737,6 +836,8 @@ export class SyncEngine {
 
       const allPaths = new Set([
         ...local.keys(),
+        ...scan.attachments,
+        ...scan.tooLarge,
         ...Object.keys(remoteFiles),
         ...Object.keys(lastFiles),
       ]);
@@ -752,6 +853,23 @@ export class SyncEngine {
         const l = local.get(path);
         const r = remoteFiles[path];
         const k = lastFiles[path];
+
+        // Attachments this sync can't carry are left exactly as they are on
+        // both sides. Their history is kept, so that once they can sync, a
+        // file is compared with what this device last saw and not treated as
+        // a clash between two strangers.
+        if (!isTextPath(path)) {
+          const here = scan.attachments.has(path) || scan.tooLarge.has(path) || l !== undefined;
+          const tooLarge = scan.tooLarge.has(path) || (r !== undefined && r.size > MAX_FILE_BYTES);
+          if (!binaryOk || tooLarge) {
+            if (here || r) {
+              if (!binaryOk) result.attachmentsSkipped = (result.attachmentsSkipped ?? 0) + 1;
+              else result.tooLarge = (result.tooLarge ?? 0) + 1;
+            }
+            if (k) newLastKnown[path] = k;
+            continue;
+          }
+        }
 
         // Case 1: Both local and remote exist
         if (l && r) {
@@ -876,29 +994,21 @@ export class SyncEngine {
               const planned = await this.readPlannedFile(path, op.l);
               await this.replaceLocalFile(path, content, planned);
               // Re-parse the pulled content so the index entry has fresh tokens
-              const filename = path.split("/").pop() ?? path;
-              newLastKnown[path] = parseFile(
-                content,
-                op.r.hash,
-                op.r.modified,
-                op.r.size,
-                filename
-              );
+              newLastKnown[path] = this.entryFor(path, content, op.r.hash, op.r.modified, op.r.size);
               result.pulled++;
               break;
             }
 
             case "conflict": {
               // Both changed → real conflict, R2 wins, save local as .conflict
-              const remoteContent = await this.adoptRemote(path, result);
-              const filename = path.split("/").pop() ?? path;
-              newLastKnown[path] = parseFile(
-                remoteContent,
-                op.r.hash,
-                op.r.modified,
-                op.r.size,
-                filename
-              );
+              const remoteContent = await this.adoptRemote(path, result, { repair: true });
+              if (remoteContent === null) {
+                // The cloud holds a ruined copy of this very file: repair it.
+                newLastKnown[path] = await this.pushLocalFile(path, { ifMatch: op.r.hash });
+                result.pushed++;
+                break;
+              }
+              newLastKnown[path] = this.entryFor(path, remoteContent, op.r.hash, op.r.modified, op.r.size);
               result.pulled++;
               break;
             }
@@ -969,6 +1079,12 @@ export class SyncEngine {
       if (result.held > 0) {
         message += ` — ${result.held} waiting until you stop typing`;
       }
+      if (result.attachmentsSkipped) {
+        message += ` — ${result.attachmentsSkipped} attachment(s) not synced: the server needs updating`;
+      }
+      if (result.tooLarge) {
+        message += ` — ${result.tooLarge} file(s) over ${MAX_FILE_BYTES / (1024 * 1024)} MB not synced`;
+      }
 
       this.onStatusChange("synced", message);
       return result;
@@ -1004,7 +1120,7 @@ export class SyncEngine {
     this.onStatusChange("syncing", "Initial upload...");
 
     try {
-      const { index: remote } = await this.fetchRemoteIndex();
+      const { index: remote, binaryOk } = await this.fetchRemoteIndex();
       const remoteCount = Object.keys(remote.files ?? {}).length;
       if (remoteCount > 0) {
         throw new Error(
@@ -1012,24 +1128,24 @@ export class SyncEngine {
         );
       }
 
-      const local = await this.buildLocalIndex();
+      const scan = await this.buildLocalIndex({}, binaryOk);
+      const local = scan.files;
+      if (scan.attachments.size > 0) result.attachmentsSkipped = scan.attachments.size;
+      if (scan.tooLarge.size > 0) result.tooLarge = scan.tooLarge.size;
       const newRemoteFiles: Record<string, FileIndexEntry> = {};
 
       let i = 0;
       const total = local.size;
 
-      for (const [path, entry] of local) {
+      for (const path of local.keys()) {
         try {
-          const file = this.app.vault.getAbstractFileByPath(path) as TFile;
-          const content = await this.app.vault.read(file);
           try {
-            await this.pushFile(path, content, { ifNoneMatch: "*" });
+            newRemoteFiles[path] = await this.pushLocalFile(path, { ifNoneMatch: "*" });
           } catch (err) {
             if (!(err instanceof PreconditionFailedError)) throw err;
             result.skipped = (result.skipped ?? 0) + 1; // already in the cloud: never overwrite
             continue;
           }
-          newRemoteFiles[path] = entry;
           result.pushed++;
           i++;
           if (i % 10 === 0 || i === total) {

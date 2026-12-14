@@ -44,8 +44,8 @@ export function debounce(fn: () => void, ms: number): () => void {
 export function normalizePath(p: string): string {
   return p.split("\\").join("/").replace(/\/+/g, "/").replace(/^\/|\/$/g, "");
 }
-type Req = { url: string; method: string; headers?: Record<string, string>; body?: string };
-type Resp = { status: number; text: string; json: unknown; headers: Record<string, string> };
+type Req = { url: string; method: string; headers?: Record<string, string>; body?: string | ArrayBuffer };
+type Resp = { status: number; text: string; json: unknown; headers: Record<string, string>; arrayBuffer?: ArrayBuffer };
 let handler: (req: Req) => Promise<Resp> | Resp = () => {
   throw new Error("no relay handler installed");
 };
