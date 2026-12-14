@@ -1,5 +1,6 @@
 import { App, Notice, PluginSettingTab, Setting, requestUrl } from "obsidian";
 import type VaultBridgePlugin from "./main";
+import { BUILD, versionLine } from "./build-info";
 
 export type LlmProvider = "anthropic" | "openai" | "google";
 
@@ -57,6 +58,10 @@ export class VaultBridgeSettingTab extends PluginSettingTab {
     containerEl.empty();
 
     containerEl.createEl("h2", { text: "Vault Bridge Settings" });
+    containerEl.createEl("p", {
+      text: versionLine(BUILD, this.plugin.manifest.version),
+      cls: "setting-item-description",
+    });
     containerEl.createEl("p", {
       text: "Sync your vault to Cloudflare R2 so Claude.ai can read and write to it from any device, even when this machine is off.",
     });

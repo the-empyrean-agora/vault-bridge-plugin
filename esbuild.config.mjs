@@ -1,8 +1,12 @@
 import esbuild from "esbuild";
 import process from "process";
 import builtins from "builtin-modules";
+import { readFileSync } from "fs";
 
 const prod = process.argv[2] === "production";
+
+// Stamped into main.js so the settings screen can say which build is running.
+const manifest = JSON.parse(readFileSync("manifest.json", "utf8"));
 
 const context = await esbuild.context({
   entryPoints: ["src/main.ts"],
@@ -30,6 +34,10 @@ const context = await esbuild.context({
   treeShaking: true,
   outfile: "main.js",
   minify: prod,
+  define: {
+    __VB_VERSION__: JSON.stringify(manifest.version),
+    __VB_BUILT__: JSON.stringify(new Date().toISOString()),
+  },
 });
 
 if (prod) {
