@@ -7,6 +7,8 @@ export interface VaultBridgeSettings {
   token: string;
   relayUrl: string;
   syncIntervalSeconds: number;
+  /** Seconds after the last edit before syncing it. 0 = wait for the interval. */
+  editSyncDelaySeconds: number;
   excludedFolders: string[];
   /**
    * Optional include-only filter. If non-empty, only files under one of these
@@ -32,6 +34,7 @@ export const DEFAULT_SETTINGS: VaultBridgeSettings = {
   token: "",
   relayUrl: "",
   syncIntervalSeconds: 180,
+  editSyncDelaySeconds: 5,
   excludedFolders: [".obsidian/plugins", ".obsidian/workspace.json", ".trash"],
   scopedFolders: [],
   enabled: true,
@@ -132,7 +135,7 @@ export class VaultBridgeSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Sync interval")
       .setDesc(
-        "How often to do a full sync check, in seconds. Periodic syncs pause while you're actively typing, so they never overwrite an in-progress edit."
+        "How often to check the cloud for changes, in seconds. Your own edits also start a sync; set that delay below."
       )
       .addText((text) =>
         text
@@ -144,6 +147,24 @@ export class VaultBridgeSettingTab extends PluginSettingTab {
               this.plugin.settings.syncIntervalSeconds = n;
               await this.plugin.saveSettings();
               this.plugin.restartSync();
+            }
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Sync after editing")
+      .setDesc(
+        "How long to wait after your last edit before syncing, in seconds. Set to 0 to sync only on the interval above. A note you've typed in during the last minute is never overwritten."
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("5")
+          .setValue(String(this.plugin.settings.editSyncDelaySeconds))
+          .onChange(async (value) => {
+            const n = parseInt(value, 10);
+            if (!isNaN(n) && n >= 0) {
+              this.plugin.settings.editSyncDelaySeconds = n;
+              await this.plugin.saveSettings();
             }
           })
       );

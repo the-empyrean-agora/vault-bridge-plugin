@@ -13,6 +13,7 @@ import {
   isInScope,
 } from "./sync";
 import { ConfirmSyncModal, FirstSyncModal } from "./confirm-modal";
+import { NOTE_IN_USE_MS, NoteActivity } from "./note-activity";
 import { historyBinding, historyStillValid, type FirstSyncInfo } from "./first-sync";
 import {
   SETUP_ACTION,
@@ -43,6 +44,8 @@ export interface SyncLogEntry {
   planned?: SyncSummary;
   /** For move batches: files renamed remotely (no content transferred). */
   moved?: number;
+  /** Notes left alone because the person was typing in them. */
+  held?: number;
 }
 
 interface PluginData {
@@ -73,7 +76,14 @@ export default class VaultBridgePlugin extends Plugin {
   private statusBarItem!: HTMLElement;
   private syncTimer: number | null = null;
   private syncInProgress = false;
-  private debouncedFileSync: (() => void) | null = null;
+  // Pending sync after an edit; each further edit restarts the wait.
+  private editSyncTimer: number | null = null;
+  // Notes being typed in, which a sync must not overwrite. Any it left alone
+  // last time (heldNotes) are retried once they have gone quiet.
+  private noteActivity = new NoteActivity();
+  private heldNotes = 0;
+  private heldRetryTimer: number | null = null;
+  private unloaded = false;
   // Timestamp of the user's most recent edit. The periodic sync uses this as a
   // write-quiet guard so it never pulls while the user is mid-keystroke.
   private lastEditTime = 0;
@@ -114,7 +124,8 @@ export default class VaultBridgePlugin extends Plugin {
       async (index) => {
         this.lastKnownIndex = index;
         await this.savePluginData();
-      }
+      },
+      (path) => this.noteActivity.inUse(path)
     );
 
     this.addSettingTab(new VaultBridgeSettingTab(this.app, this));
@@ -145,13 +156,6 @@ export default class VaultBridgePlugin extends Plugin {
       callback: () => this.initialUpload(),
     });
 
-    // Debounced reactive sync — when local files change, sync after 5s of quiet
-    this.debouncedFileSync = debounce(
-      () => this.syncNow().catch(console.error),
-      5000,
-      true
-    );
-
     // Debounced move flush — renames coalesce for 2s, then ship as one batch.
     this.debouncedMoveFlush = debounce(
       () => this.flushPendingMoves().catch(console.error),
@@ -179,8 +183,9 @@ export default class VaultBridgePlugin extends Plugin {
     // the window *before* that flush. "editor-change" fires on every keystroke,
     // so it keeps lastEditTime fresh during an active ramble and closes that gap.
     this.registerEvent(
-      this.app.workspace.on("editor-change", () => {
+      this.app.workspace.on("editor-change", (_editor, info) => {
         this.lastEditTime = Date.now();
+        if (info?.file) this.noteActivity.typed(info.file.path);
       })
     );
 
@@ -195,7 +200,9 @@ export default class VaultBridgePlugin extends Plugin {
   }
 
   onunload() {
+    this.unloaded = true;
     this.stopSyncTimer();
+    this.cancelPendingSyncs();
   }
 
   async loadPluginData() {
@@ -330,6 +337,8 @@ export default class VaultBridgePlugin extends Plugin {
       }
       this.consecutiveDefers = 0;
       if (!result.aborted) this.lastBlockedSignature = null;
+      this.heldNotes = result.held;
+      if (result.held > 0) this.scheduleHeldRetry();
       await this.recordSync({
         at: new Date().toISOString(),
         trigger,
@@ -344,6 +353,7 @@ export default class VaultBridgePlugin extends Plugin {
           ? [`first sync: the cloud vault already has ${result.firstSyncBlocked.remoteFiles} files; waiting for confirmation`]
           : result.errors.slice(0, 10),
         planned: result.planned,
+        held: result.held || undefined,
       });
       if (result.aborted) return;
       if (result.errors.length > 0) {
@@ -352,12 +362,18 @@ export default class VaultBridgePlugin extends Plugin {
         );
         console.warn("[VaultBridge] Sync errors:", result.errors);
       }
+      if (opts.interactive && result.held > 0) {
+        new Notice(
+          `Vault Bridge: left ${result.held} note(s) alone because you're editing them. They'll sync about a minute after you stop typing.`
+        );
+      }
       if (result.conflicts > 0) {
         new Notice(
           `Vault Bridge: ${result.conflicts} conflict(s). See .conflict.md files.`
         );
       }
     } catch (err) {
+      this.heldNotes = 0; // the next edit or timed sync picks these up
       this.consecutiveFailures++;
       console.warn(
         `[VaultBridge] Sync failed (${this.consecutiveFailures}):`,
@@ -469,6 +485,7 @@ export default class VaultBridgePlugin extends Plugin {
       const extras =
         (deletes > 0 ? ` ✕${deletes}` : "") +
         (e.conflicts > 0 ? ` ⚠${e.conflicts}` : "") +
+        (e.held ? `, ${e.held} waiting` : "") +
         (e.errors.length > 0 ? `, ${e.errors.length} err` : "");
       return `${time} ${e.trigger}: ↓${e.pulled} ↑${e.pushed}${extras}`;
     });
@@ -563,7 +580,7 @@ export default class VaultBridgePlugin extends Plugin {
     // is active. (editor-change covers in-editor typing pre-flush; this covers
     // create/delete/rename and external modifications.)
     this.lastEditTime = Date.now();
-    this.debouncedFileSync?.();
+    this.scheduleEditSync();
   }
 
   // --- Rename batching (O3: renames become first-class moves) ---
@@ -588,13 +605,14 @@ export default class VaultBridgePlugin extends Plugin {
     this.lastEditTime = Date.now();
 
     if (file instanceof TFile) {
+      this.noteActivity.renamed(oldPath, file.path);
       const fromOut = this.outOfScope(oldPath);
       const toOut = this.outOfScope(file.path);
       if (fromOut && toOut) return; // never synced, never will be
       if (fromOut || toOut) {
         // Half-in-scope: the file appears or disappears from the synced set —
         // that's an add/delete, not a move; the normal diff handles it.
-        this.debouncedFileSync?.();
+        this.scheduleEditSync();
         return;
       }
       this.recordMove(oldPath, file.path);
@@ -643,7 +661,7 @@ export default class VaultBridgePlugin extends Plugin {
       const dest = rebase(path);
       if (this.outOfScope(dest)) {
         // Moved out of the synced set — the normal diff handles the delete.
-        this.debouncedFileSync?.();
+        this.scheduleEditSync();
         continue;
       }
       this.recordMove(path, dest);
@@ -720,6 +738,55 @@ export default class VaultBridgePlugin extends Plugin {
     if (needFullSync) await this.syncNow();
   }
 
+  // --- Syncs triggered by edits ---
+
+  /**
+   * Sync once edits have paused for the chosen delay. With the delay at 0,
+   * edits wait for the periodic sync.
+   */
+  private scheduleEditSync(): void {
+    if (this.editSyncTimer !== null) window.clearTimeout(this.editSyncTimer);
+    this.editSyncTimer = null;
+    const delay = this.settings.editSyncDelaySeconds;
+    if (delay <= 0) return;
+    this.editSyncTimer = window.setTimeout(() => {
+      this.editSyncTimer = null;
+      this.backgroundSync().catch(console.error);
+    }, delay * 1000);
+  }
+
+  /**
+   * The last sync left notes alone because they were being typed in. Try
+   * again once they could be free, rather than waiting a whole sync interval.
+   */
+  private scheduleHeldRetry(): void {
+    if (this.unloaded) return; // a sync that outlived the plugin
+    if (this.heldRetryTimer !== null) window.clearTimeout(this.heldRetryTimer);
+    this.heldRetryTimer = window.setTimeout(async () => {
+      this.heldRetryTimer = null;
+      await this.backgroundSync().catch(console.error);
+      // Still waiting if that sync stood down (a rename or Claude's writes).
+      if (this.heldNotes > 0 && this.heldRetryTimer === null) this.scheduleHeldRetry();
+    }, NOTE_IN_USE_MS + 1000);
+  }
+
+  /** A delayed sync. Sync may have been turned off while it waited. */
+  private async backgroundSync(): Promise<void> {
+    if (!this.settings.enabled || !this.isConfigured()) {
+      this.heldNotes = 0;
+      return;
+    }
+    await this.syncNow();
+  }
+
+  private cancelPendingSyncs(): void {
+    if (this.editSyncTimer !== null) window.clearTimeout(this.editSyncTimer);
+    if (this.heldRetryTimer !== null) window.clearTimeout(this.heldRetryTimer);
+    this.editSyncTimer = null;
+    this.heldRetryTimer = null;
+    this.heldNotes = 0;
+  }
+
   // --- Periodic sync timer ---
 
   private startSyncTimer() {
@@ -733,8 +800,8 @@ export default class VaultBridgePlugin extends Plugin {
       // editor buffer flushes to disk) overwrites unsaved text, because the
       // on-disk file still matches last-known and the three-way diff mis-reads
       // it as "remote-only changed". Defer to a later tick once they pause.
-      // Manual "Sync now" and the post-edit debounced push deliberately bypass
-      // this — they're intentional and quiet-by-construction.
+      // Manual "Sync now" and the post-edit sync bypass this; for those, the
+      // engine itself won't overwrite a note in use (note-activity.ts).
       if (Date.now() - this.lastEditTime < this.QUIET_PERIOD_MS) {
         return;
       }

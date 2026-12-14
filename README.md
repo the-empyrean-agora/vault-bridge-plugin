@@ -60,7 +60,8 @@ Open Settings → Vault Bridge to configure:
 | **Enabled** | Turn sync on/off without uninstalling the plugin |
 | **Token** | Your Vault Bridge access token (provided by your admin) |
 | **Relay URL** | Your Vault Bridge relay endpoint — from your admin, or your own deployment |
-| **Sync interval** | How often to do a full sync check (default: 180 seconds; periodic syncs pause while you're actively typing) |
+| **Sync interval** | How often to check the cloud for changes (default: 180 seconds) |
+| **Sync after editing** | How long to wait after your last edit before syncing (default: 5 seconds). Set to 0 to sync only on the interval |
 | **Excluded folders** | Comma-separated paths to skip (defaults exclude Obsidian internals) |
 | **Scoped folders** | Optional. If set, sync **only** files under these folders — useful for a secondary device that should see just a subset of the vault (e.g. only `Work/` on a work PC) |
 
@@ -86,7 +87,11 @@ In normal use, conflicts are extremely rare:
 - When Obsidian is open, the plugin syncs constantly, so Claude's writes are pulled almost immediately
 - When Obsidian is closed, you're not editing files
 
-If a true conflict happens — same file modified both locally and in R2 since the last sync — the **R2 version wins** and your local version is saved as `<filename>.conflict.md`. You can review and merge manually.
+If a true conflict happens — same file modified both locally and in R2 since the last sync — the **R2 version wins** and your local version is saved as `<filename>.conflict.md`. You can review and merge manually. If the same note conflicts again before you've dealt with the first copy, the new one is saved as `<filename>.2.conflict.md` (then `.3.`, and so on), so an earlier copy is never overwritten.
+
+A sync never overwrites or deletes a note you've typed in during the last minute, or one that changes while the sync is running. It leaves the note alone and tries again about a minute later.
+
+**Run only one sync between your devices.** If Obsidian Sync (or iCloud, OneDrive or similar) already copies the vault between two machines, turn Vault Bridge on for just one of them. With both running, each can deliver a different half-typed version of the same note, which causes constant conflicts.
 
 ## Setup code
 

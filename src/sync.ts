@@ -52,6 +52,9 @@ export interface SyncResult {
   /** Present when aborted because a first sync met a cloud vault that already
    *  has files and nobody confirmed it is this vault's own. */
   firstSyncBlocked?: FirstSyncInfo;
+  /** Notes left alone because the person was typing in them, or they changed
+   *  mid-sync. Nothing is lost: the next sync plans them again. */
+  held: number;
   /** initialUpload only: files left alone because the cloud already had them. */
   skipped?: number;
 }
@@ -108,8 +111,10 @@ type PlannedOp =
       path: string;
       r: FileIndexEntry;
       k?: FileIndexEntry;
+      /** Hash of the local file at plan time; absent if there wasn't one. */
+      l?: string;
     }
-  | { action: "push-new" | "delete-local"; path: string; k?: FileIndexEntry };
+  | { action: "push-new" | "delete-local"; path: string; k?: FileIndexEntry; l?: string };
 
 // --- Helpers ---
 
@@ -122,6 +127,18 @@ class PreconditionFailedError extends Error {
   constructor(public readonly path: string) {
     super(`Precondition failed for ${path} (changed remotely)`);
     this.name = "PreconditionFailedError";
+  }
+}
+
+/**
+ * Thrown instead of overwriting or deleting a local note that is in use or
+ * has changed since the plan. The apply loop counts it and moves on, keeping
+ * the last-known entry so the next sync plans the note afresh.
+ */
+class NoteHeldError extends Error {
+  constructor(public readonly path: string) {
+    super(`Left ${path} alone: it is being edited`);
+    this.name = "NoteHeldError";
   }
 }
 
@@ -242,7 +259,9 @@ export class SyncEngine {
     private settings: VaultBridgeSettings,
     private onStatusChange: (status: SyncStatus, message?: string) => void,
     private loadLastKnown: () => Promise<VaultIndex>,
-    private saveLastKnown: (index: VaultIndex) => Promise<void>
+    private saveLastKnown: (index: VaultIndex) => Promise<void>,
+    /** True while the person is typing in this note. See note-activity.ts. */
+    private isInUse: (path: string) => boolean = () => false
   ) {}
 
   /**
@@ -499,18 +518,7 @@ export class SyncEngine {
     result: SyncResult,
     newLastKnown: Record<string, FileIndexEntry>
   ): Promise<void> {
-    const remoteContent = await this.pullFile(path);
-    let localContent: string | null = null;
-    try {
-      localContent = await this.readLocalFile(path);
-    } catch {
-      localContent = null; // local may have been deleted — nothing to preserve
-    }
-    if (localContent !== null && localContent !== remoteContent) {
-      await this.writeLocalFile(`${path}.conflict.md`, localContent);
-      result.conflicts++;
-    }
-    await this.writeLocalFile(path, remoteContent);
+    const remoteContent = await this.adoptRemote(path, result);
     const filename = path.split("/").pop() ?? path;
     const hash = await sha256(remoteContent);
     const size = new TextEncoder().encode(remoteContent).length;
@@ -522,6 +530,84 @@ export class SyncEngine {
       filename
     );
     result.pulled++;
+  }
+
+  /**
+   * R2 wins: replace the local note with the remote one, first saving the
+   * local text as `.conflict.md` if it differs. Returns the remote content.
+   */
+  private async adoptRemote(path: string, result: SyncResult): Promise<string> {
+    if (this.isInUse(path)) throw new NoteHeldError(path);
+    const remoteContent = await this.pullFile(path);
+    const localContent = await this.readLocalFileIfExists(path);
+    if (localContent !== null && localContent !== remoteContent) {
+      if (this.isInUse(path)) throw new NoteHeldError(path);
+      await this.saveConflictCopy(path, localContent);
+      await this.replaceLocalFile(path, remoteContent, localContent);
+      result.conflicts++;
+    } else {
+      await this.replaceLocalFile(path, remoteContent, localContent);
+    }
+    return remoteContent;
+  }
+
+  /**
+   * Save `content` beside the note as `<name>.conflict.md`. An earlier copy is
+   * never overwritten: a second conflict on the same note goes to
+   * `<name>.2.conflict.md`, then `.3.`, and so on. Skipped if a copy already
+   * holds this exact text. Every name ends in `.conflict.md`, which is what
+   * the relay matches to keep copies out of search.
+   */
+  private async saveConflictCopy(path: string, content: string): Promise<void> {
+    for (let n = 1; ; n++) {
+      const copyPath = n === 1 ? `${path}.conflict.md` : `${path}.${n}.conflict.md`;
+      const existing = await this.readLocalFileIfExists(copyPath);
+      if (existing === content) return;
+      if (existing === null) {
+        await this.writeLocalFile(copyPath, content);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Overwrite a local note, but only if it still holds `expected` (null = no
+   * such file) and nobody is typing in it. The check and the write happen in
+   * one step (vault.process), so text typed during the sync can't slip in
+   * between and be lost. Otherwise throws NoteHeldError, with nothing written.
+   */
+  private async replaceLocalFile(
+    path: string,
+    content: string,
+    expected: string | null
+  ): Promise<void> {
+    if (this.isInUse(path)) throw new NoteHeldError(path);
+    const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
+    if (!(file instanceof TFile)) {
+      if (expected !== null) throw new NoteHeldError(path); // deleted mid-sync
+      await this.writeLocalFile(path, content);
+      return;
+    }
+    let ok = false;
+    await this.app.vault.process(file, (current) => {
+      ok = current === content || (current === expected && !this.isInUse(path));
+      return ok ? content : current;
+    });
+    if (!ok) throw new NoteHeldError(path);
+  }
+
+  /**
+   * Read a local note that the plan saw with hash `plannedHash` (undefined =
+   * no such file). Throws NoteHeldError if it has changed since.
+   */
+  private async readPlannedFile(
+    path: string,
+    plannedHash: string | undefined
+  ): Promise<string | null> {
+    const content = await this.readLocalFileIfExists(path);
+    const hash = content === null ? undefined : await sha256(content);
+    if (hash !== plannedHash) throw new NoteHeldError(path);
+    return content;
   }
 
   /**
@@ -585,14 +671,11 @@ export class SyncEngine {
   }
 
   /**
-   * Read a local file's content.
+   * Read a local file's content, or null if there's no such file.
    */
-  private async readLocalFile(path: string): Promise<string> {
+  private async readLocalFileIfExists(path: string): Promise<string | null> {
     const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
-    if (!(file instanceof TFile)) {
-      throw new Error(`Local file not found: ${path}`);
-    }
-    return await this.app.vault.read(file);
+    return file instanceof TFile ? await this.app.vault.read(file) : null;
   }
 
   /**
@@ -608,6 +691,7 @@ export class SyncEngine {
       errors: [],
       aborted: false,
       deferred: false,
+      held: 0,
     };
 
     if (!this.settings.token) {
@@ -681,9 +765,9 @@ export class SyncEngine {
           if (localChanged && !remoteChanged) {
             ops.push({ action: "push", path, r, k });
           } else if (!localChanged && remoteChanged) {
-            ops.push({ action: "pull", path, r, k });
+            ops.push({ action: "pull", path, r, k, l: l.hash });
           } else {
-            ops.push({ action: "conflict", path, r, k });
+            ops.push({ action: "conflict", path, r, k, l: l.hash });
           }
           continue;
         }
@@ -692,7 +776,7 @@ export class SyncEngine {
         if (l && !r) {
           if (k && l.hash === k.hash) {
             // Was previously synced and unchanged locally → R2 deleted it → delete locally
-            ops.push({ action: "delete-local", path, k });
+            ops.push({ action: "delete-local", path, k, l: l.hash });
           } else {
             // New local file (or local edited + R2 deleted = treat as new)
             ops.push({ action: "push-new", path, k });
@@ -787,8 +871,10 @@ export class SyncEngine {
             }
 
             case "pull": {
+              if (this.isInUse(path)) throw new NoteHeldError(path);
               const content = await this.pullFile(path);
-              await this.writeLocalFile(path, content);
+              const planned = await this.readPlannedFile(path, op.l);
+              await this.replaceLocalFile(path, content, planned);
               // Re-parse the pulled content so the index entry has fresh tokens
               const filename = path.split("/").pop() ?? path;
               newLastKnown[path] = parseFile(
@@ -804,13 +890,7 @@ export class SyncEngine {
 
             case "conflict": {
               // Both changed → real conflict, R2 wins, save local as .conflict
-              const localContent = await this.readLocalFile(path);
-              const remoteContent = await this.pullFile(path);
-              if (localContent !== remoteContent) {
-                await this.writeLocalFile(`${path}.conflict.md`, localContent);
-                result.conflicts++;
-              }
-              await this.writeLocalFile(path, remoteContent);
+              const remoteContent = await this.adoptRemote(path, result);
               const filename = path.split("/").pop() ?? path;
               newLastKnown[path] = parseFile(
                 remoteContent,
@@ -824,6 +904,8 @@ export class SyncEngine {
             }
 
             case "delete-local": {
+              await this.readPlannedFile(path, op.l);
+              if (this.isInUse(path)) throw new NoteHeldError(path);
               await this.deleteLocalFile(path);
               result.deletedLocal++;
               // Don't add to newLastKnown (file gone)
@@ -846,8 +928,12 @@ export class SyncEngine {
             }
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          result.errors.push(`${path}: ${msg}`);
+          if (err instanceof NoteHeldError) {
+            result.held++;
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            result.errors.push(`${path}: ${msg}`);
+          }
           // Preserve last-known entry for this path so we retry next sync
           if (op.k) newLastKnown[path] = op.k;
         }
@@ -880,6 +966,10 @@ export class SyncEngine {
         }
       }
 
+      if (result.held > 0) {
+        message += ` — ${result.held} waiting until you stop typing`;
+      }
+
       this.onStatusChange("synced", message);
       return result;
     } catch (err) {
@@ -908,6 +998,7 @@ export class SyncEngine {
       errors: [],
       aborted: false,
       deferred: false,
+      held: 0,
     };
 
     this.onStatusChange("syncing", "Initial upload...");
