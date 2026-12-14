@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { SyncEngine, type VaultIndex } from "../src/sync";
 import { MAX_FILE_BYTES, conflictCopyPath, isTextPath, isTextReadingOf } from "../src/file-kind";
+import { largeSyncExplanation, pausedSyncNotice } from "../src/large-sync-text";
 import { fakeApp, installRelay, readAsText, sha256, type Stored } from "./fakes";
 
 const settings = {
@@ -33,6 +34,8 @@ async function setup(opts: {
   /** What the last sync on this device recorded, by an older plugin unless `byteHash` is set. */
   history?: Record<string, Stored>;
   oldRelay?: boolean;
+  /** Large-sync confirmation threshold; 0 (the default here) switches the check off. */
+  threshold?: number;
 }) {
   const relay = installRelay({ ...NOTE, ...opts.remote });
   relay.binary = !opts.oldRelay;
@@ -42,15 +45,16 @@ async function setup(opts: {
   for (const [p, c] of Object.entries({ ...NOTE, ...opts.history })) {
     known.files[p] = { hash: await sha256(c), modified: "", size: 0 } as any;
   }
+  const own = { ...settings, largeSyncThreshold: opts.threshold ?? 0 };
   const engine = new SyncEngine(
     fake.app,
-    settings,
+    own,
     () => {},
     async () => known,
     async (i) => void (known = i),
     (p) => inUse.has(p)
   );
-  return { relay, ...fake, inUse, engine, sync: () => engine.sync(), known: () => known };
+  return { relay, ...fake, inUse, engine, settings: own, sync: () => engine.sync(), known: () => known };
 }
 
 describe("an attachment", () => {
@@ -158,6 +162,75 @@ describe("an attachment that an older version ruined", () => {
     expect(await t.sync()).toMatchObject({ pulled: 1, conflicts: 0, errors: [] });
     expect(t.store.get("photo.jpg")).toEqual(JPEG);
     expect([...t.store.keys()].sort()).toEqual(["note.md", "photo.jpg"]);
+  });
+});
+
+describe("the large-sync check on the first sync after updating", () => {
+  const three = { "a.jpg": JPEG, "b.jpg": JPEG_2, "c.jpg": JPEG_3 };
+  const ruined = Object.fromEntries(Object.entries(three).map(([p, bytes]) => [p, readAsText(bytes)]));
+
+  it("counts attachments being sent again apart from other changes", async () => {
+    const t = await setup({
+      threshold: 3,
+      local: { ...three, "edited.md": "new" },
+      remote: { ...ruined, "edited.md": "old" },
+      history: { ...ruined, "edited.md": "old" },
+    });
+    expect(await t.sync()).toMatchObject({
+      aborted: true,
+      planned: { pushes: 4, mutations: 4, attachmentReuploads: 3 },
+    });
+    expect(t.relay.puts).toEqual([]);
+  });
+
+  it("doesn't count an ordinary change to an attachment", async () => {
+    const t = await setup({ local: three });
+    await t.sync();
+    t.write("a.jpg", JPEG_3);
+    t.write("b.jpg", JPEG);
+    t.write("c.jpg", JPEG_2);
+    t.settings.largeSyncThreshold = 2;
+    expect(await t.sync()).toMatchObject({ aborted: true, planned: { pushes: 3, attachmentReuploads: 0 } });
+  });
+
+  const summary = (over: Record<string, number>) => ({
+    pulls: 0,
+    pushes: 0,
+    deletesLocal: 0,
+    deletesRemote: 0,
+    conflicts: 0,
+    mutations: 0,
+    attachmentReuploads: 0,
+    ...over,
+  });
+
+  it("explains a sync that is only attachments being sent again", () => {
+    const text = largeSyncExplanation(summary({ pushes: 40, mutations: 40, attachmentReuploads: 40 }), 25).join(" ");
+    expect(text).toContain("40 attachments");
+    expect(text).toContain("once after updating");
+    expect(text).not.toContain("folder reorg");
+  });
+
+  it("keeps the warning when other changes are mixed in", () => {
+    const text = largeSyncExplanation(
+      summary({ pushes: 30, deletesRemote: 5, mutations: 35, attachmentReuploads: 1 }),
+      25
+    ).join(" ");
+    expect(text).toContain("folder reorg");
+    expect(text).toContain("1 attachment being sent again");
+  });
+
+  it("is unchanged when no attachments are involved", () => {
+    const text = largeSyncExplanation(summary({ pushes: 30, mutations: 30 }), 25).join(" ");
+    expect(text).toContain("folder reorg");
+    expect(text).not.toContain("attachment");
+  });
+
+  it("says so in the background notice too", () => {
+    expect(pausedSyncNotice(summary({ pushes: 30, mutations: 30, attachmentReuploads: 28 }))).toContain(
+      "28 attachments"
+    );
+    expect(pausedSyncNotice(summary({ pushes: 30, mutations: 30 }))).not.toContain("attachment");
   });
 });
 

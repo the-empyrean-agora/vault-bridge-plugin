@@ -1,6 +1,7 @@
 import { App, Modal, Setting } from "obsidian";
 import type { SyncSummary } from "./sync";
 import type { FirstSyncInfo } from "./first-sync";
+import { largeSyncExplanation } from "./large-sync-text";
 
 /**
  * Confirmation dialog shown when a planned sync exceeds the large-sync
@@ -30,9 +31,9 @@ export class ConfirmSyncModal extends Modal {
     const { contentEl } = this;
     this.titleEl.setText("Vault Bridge — confirm large sync");
 
-    contentEl.createEl("p", {
-      text: `This sync wants to make ${this.summary.mutations} changes — above the confirmation threshold of ${this.threshold}. A count this size usually means a folder reorg or bulk edit; it can also mean a divergent copy about to overwrite the other side.`,
-    });
+    for (const text of largeSyncExplanation(this.summary, this.threshold)) {
+      contentEl.createEl("p", { text });
+    }
 
     const list = contentEl.createEl("ul");
     const row = (n: number, text: string) => {

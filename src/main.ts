@@ -13,6 +13,7 @@ import {
   isInScope,
 } from "./sync";
 import { ConfirmSyncModal, FirstSyncModal } from "./confirm-modal";
+import { pausedSyncNotice } from "./large-sync-text";
 import { NOTE_IN_USE_MS, NoteActivity } from "./note-activity";
 import { historyBinding, historyStillValid, type FirstSyncInfo } from "./first-sync";
 import {
@@ -445,10 +446,7 @@ export default class VaultBridgePlugin extends Plugin {
     ].join("/");
     if (sig === this.lastBlockedSignature) return;
     this.lastBlockedSignature = sig;
-    new Notice(
-      `Vault Bridge: sync paused — ${summary.mutations} pending changes (↑${summary.pushes} ✕${summary.deletesLocal + summary.deletesRemote} conflicts ${summary.conflicts}) exceed the confirmation threshold. Run "Sync now" to review and apply.`,
-      10_000
-    );
+    new Notice(pausedSyncNotice(summary), 10_000);
   }
 
   /** Append to the persisted sync log. Never throws — logging must not break sync. */

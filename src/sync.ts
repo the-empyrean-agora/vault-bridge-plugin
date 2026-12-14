@@ -85,6 +85,12 @@ export interface SyncSummary {
   conflicts: number;
   /** pushes + deletes + conflicts — the destructive subset the guardrail counts. */
   mutations: number;
+  /**
+   * How many of the pushes are attachments an older version recorded as text,
+   * now being sent again as bytes. Expected once after updating to 0.11; the
+   * confirmation dialog says so instead of warning about a reorg.
+   */
+  attachmentReuploads: number;
 }
 
 /** Outcome of a move batch: successes already rekeyed in last-known. */
@@ -128,6 +134,8 @@ type PlannedOp =
       path: string;
       r: FileIndexEntry;
       k?: FileIndexEntry;
+      /** A push of an attachment last synced by a version that read it as text. */
+      reupload?: boolean;
       /** Hash of the local file at plan time; absent if there wasn't one. */
       l?: string;
     }
@@ -249,6 +257,7 @@ function summarise(ops: PlannedOp[]): SyncSummary {
     deletesRemote: 0,
     conflicts: 0,
     mutations: 0,
+    attachmentReuploads: 0,
   };
   for (const op of ops) {
     switch (op.action) {
@@ -256,6 +265,9 @@ function summarise(ops: PlannedOp[]): SyncSummary {
         s.pulls++;
         break;
       case "push":
+        s.pushes++;
+        if (op.reupload) s.attachmentReuploads++;
+        break;
       case "push-new":
         s.pushes++;
         break;
@@ -881,7 +893,10 @@ export class SyncEngine {
           const localChanged = !k || l.hash !== k.hash;
           const remoteChanged = !k || r.hash !== k.hash;
           if (localChanged && !remoteChanged) {
-            ops.push({ action: "push", path, r, k });
+            // An attachment whose history has no byte hash was last synced
+            // as text: this push is the one-off re-send, not an edit.
+            const reupload = !isTextPath(path) && !!k && !(k as ByteHashedEntry).byteHash;
+            ops.push({ action: "push", path, r, k, reupload });
           } else if (!localChanged && remoteChanged) {
             ops.push({ action: "pull", path, r, k, l: l.hash });
           } else {
